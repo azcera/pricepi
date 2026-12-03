@@ -37,7 +37,7 @@ final class AppUpdates {
             } else if (app.getPackageManager().canRequestPackageInstalls()) {
                 app.run(() -> install(release), ignored -> app.brief("Обновление передано Android."));
             } else {
-                app.brief("Разрешите установку обновлений для «Прицепы Твери» и вернитесь в приложение.");
+                app.brief("Разрешите установку обновлений для «" + app.getString(R.string.app_name) + "» и вернитесь в приложение.");
                 app.startActivityForResult(new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
                     Uri.parse("package:" + app.getPackageName())), ALLOW_INSTALL);
             }
