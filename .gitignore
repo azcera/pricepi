@@ -1,0 +1,15 @@
+node_modules/
+dist/
+.env*
+!.env.example
+.gradle/
+.kotlin/
+supabase/.temp/
+supabase/.branches/
+build/
+local.properties
+google-services.json
+*.jks
+*.keystore
+*.zip
+*.apk

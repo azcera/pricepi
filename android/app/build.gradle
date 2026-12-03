@@ -1,0 +1,128 @@
+plugins {
+    id 'com.android.application' version '8.11.1'
+}
+
+def localPort = providers.gradleProperty('pricepiLocalPort').getOrElse('8787')
+if (!localPort.matches('[1-9][0-9]{0,4}') || localPort.toInteger() > 65535) {
+    throw new GradleException('pricepiLocalPort must be a valid port')
+}
+def firebaseFields = [
+    firebaseAppId: 'google_app_id',
+    firebaseApiKey: 'google_api_key',
+    firebaseProjectId: 'project_id',
+    firebaseSenderId: 'gcm_defaultSenderId'
+]
+def firebaseConfig = firebaseFields.collectEntries { name, resource ->
+    [(resource): providers.gradleProperty(name).getOrElse('')]
+}
+def demo = providers.gradleProperty('pricepiDemo').isPresent()
+def releaseVersion = providers.gradleProperty('pricepiVersion').getOrElse('1.0.0')
+if (!releaseVersion.matches(/(?:0|[1-9][0-9]{0,2})(?:\.(?:0|[1-9][0-9]{0,2})){2}/) || releaseVersion == '0.0.0') {
+    throw new GradleException('pricepiVersion must have three version components from 0 to 999')
+}
+def (major, minor, patch) = releaseVersion.tokenize('.').collect { it.toInteger() }
+def releaseStore = providers.environmentVariable('PRICEPI_KEYSTORE').orNull
+def releasePassword = providers.environmentVariable('PRICEPI_KEY_PASSWORD').orNull
+if ((releaseStore == null) != (releasePassword == null)) {
+    throw new GradleException('Set both PRICEPI_KEYSTORE and PRICEPI_KEY_PASSWORD for release signing')
+}
+def firebaseConfigPath = providers.gradleProperty('pricepiFirebaseConfig')
+def defaultFirebaseFile = file(demo ? 'src/demo/google-services.json' : 'google-services.json')
+if (firebaseConfigPath.isPresent() || (defaultFirebaseFile.isFile() && firebaseConfig.values().every { it.isEmpty() })) {
+    if (firebaseConfig.values().any { !it.isEmpty() }) {
+        throw new GradleException('Use either pricepiFirebaseConfig or the four Firebase properties')
+    }
+    def configSource = firebaseConfigPath.isPresent() ? rootProject.file(firebaseConfigPath.get()) : defaultFirebaseFile
+    def firebase = new groovy.json.JsonSlurper().parse(configSource)
+    def packageName = demo ? 'ru.pricepi.staff.demo' : 'ru.pricepi.staff'
+    def client = firebase.client.find { it.client_info.android_client_info.package_name == packageName }
+    if (client == null) throw new GradleException("Firebase JSON has no client for ${packageName}")
+    firebaseConfig = [
+        google_app_id: client.client_info.mobilesdk_app_id ?: '',
+        google_api_key: client.api_key?.find { it.current_key }?.current_key ?: '',
+        project_id: firebase.project_info.project_id ?: '',
+        gcm_defaultSenderId: firebase.project_info.project_number ?: ''
+    ]
+    if (firebaseConfig.values().any { it.isEmpty() }) {
+        throw new GradleException('Firebase JSON is missing Android configuration values')
+    }
+}
+if (firebaseConfig.values().any { !it.isEmpty() } && firebaseConfig.values().any { it.isEmpty() }) {
+    throw new GradleException('Set all four Firebase properties together')
+}
+def remoteApi = providers.gradleProperty('pricepiApiUrl')
+def apiUrl = { fallback -> groovy.json.JsonOutput.toJson(remoteApi.getOrElse(fallback)) }
+if (remoteApi.isPresent() && !remoteApi.get().matches('https://[a-zA-Z0-9.-]+(:[0-9]+)?/?')) {
+    throw new GradleException('pricepiApiUrl must be an HTTPS origin')
+}
+
+android {
+    namespace 'ru.pricepi.staff'
+    compileSdk 36
+    defaultConfig {
+        applicationId 'ru.pricepi.staff'
+        minSdk 26
+        targetSdk 35
+        versionCode major * 1_000_000 + minor * 1_000 + patch
+        versionName releaseVersion
+        buildConfigField 'String', 'API_URL', apiUrl('https://d5dp359l5njvv6gg07m8.fovt0b64.apigw.yandexcloud.net')
+        buildConfigField 'boolean', 'PUSH_CONFIGURED', String.valueOf(!firebaseConfig.google_app_id.isEmpty())
+        firebaseConfig.findAll { resource, value -> !value.isEmpty() }.each { resource, value ->
+            resValue 'string', resource, value
+        }
+    }
+    signingConfigs {
+        if (releaseStore != null) {
+            release {
+                storeFile file(releaseStore)
+                storePassword releasePassword
+                keyAlias 'pricepi'
+                keyPassword releasePassword
+            }
+        }
+    }
+    buildTypes {
+        release {
+            if (releaseStore != null) signingConfig signingConfigs.release
+        }
+        debug {
+            if (demo) {
+                applicationIdSuffix '.demo'
+                buildConfigField 'String', 'API_URL', apiUrl('http://10.0.2.2:' + localPort)
+            }
+        }
+    }
+    buildFeatures { buildConfig true }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}
+
+def compileRules = tasks.register('compileBookingRulesTest', JavaCompile) {
+    source = files('src/main/java/ru/pricepi/staff/BookingRules.java', 'src/test/java/ru/pricepi/staff/BookingRulesTest.java')
+    classpath = files()
+    destinationDirectory = layout.buildDirectory.dir('bookingRulesTest')
+    options.encoding = 'UTF-8'
+}
+tasks.register('bookingRulesTest', JavaExec) {
+    dependsOn compileRules
+    classpath = files(layout.buildDirectory.dir('bookingRulesTest'))
+    mainClass = 'ru.pricepi.staff.BookingRulesTest'
+}
+def compileReleaseVersion = tasks.register('compileReleaseVersionTest', JavaCompile) {
+    source = files('src/main/java/ru/pricepi/staff/ReleaseVersion.java', 'src/test/java/ru/pricepi/staff/ReleaseVersionTest.java')
+    classpath = files()
+    destinationDirectory = layout.buildDirectory.dir('releaseVersionTest')
+    options.encoding = 'UTF-8'
+}
+tasks.register('releaseVersionTest', JavaExec) {
+    dependsOn compileReleaseVersion
+    classpath = files(layout.buildDirectory.dir('releaseVersionTest'))
+    mainClass = 'ru.pricepi.staff.ReleaseVersionTest'
+}
+dependencies {
+    implementation 'androidx.core:core:1.17.0'
+    implementation 'androidx.swiperefreshlayout:swiperefreshlayout:1.1.0'
+    implementation 'com.google.firebase:firebase-messaging:25.0.1'
+}
