@@ -1,0 +1,188 @@
+<!doctype html>
+<html lang="ru">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; connect-src 'self'; img-src https://tile.openstreetmap.org; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>Точка выдачи</title>
+<style>
+  body { margin: 0; font: 14px sans-serif; background: #e7ece7; }
+  #map { position: fixed; inset: 0; overflow: hidden; touch-action: none; }
+  #fallback, #tiles img { position: absolute; left: 0; top: 0; pointer-events: none; }
+  #tiles img { width: 256px; height: 256px; visibility: hidden; }
+  #tiles img.loaded { visibility: visible; }
+  #pin { position: absolute; left: 50%; top: 50%; width: 15px; height: 15px;
+    border: 3px solid white; background: #36654d; border-radius: 50%;
+    transform: translate(-50%, -50%);
+    pointer-events: none; box-shadow: 0 1px 5px #3336; }
+  #zoom { position: absolute; right: 10px; top: 10px; display: grid; gap: 5px; }
+  button { width: 42px; height: 42px; background: white; border: 0; border-radius: 8px; color: #22372b; font-size: 24px; }
+  #credit { position: absolute; right: 0; bottom: 0; padding: 4px 7px; background: white; font-size: 11px; pointer-events: none; }
+  #status { position: absolute; left: 7px; top: 10px; max-width: 58%; padding: 5px 8px;
+    border-radius: 5px; background: white; color: #384c42; font-size: 12px; pointer-events: none; }
+</style>
+<div id="map" aria-label="Карта">
+  <canvas id="fallback" aria-hidden="true"></canvas>
+  <div id="tiles" aria-hidden="true"></div>
+  <div id="pin"></div>
+  <div id="zoom"><button aria-label="Приблизить">+</button><button aria-label="Отдалить">−</button></div>
+  <div id="status" role="status" hidden></div>
+  <div id="credit">© OpenStreetMap contributors</div>
+</div>
+<script>
+  const map = document.querySelector('#map');
+  const tiles = document.querySelector('#tiles');
+  const canvas = document.querySelector('#fallback');
+  const pencil = canvas.getContext('2d');
+  const status = document.querySelector('#status');
+  const visible = new Map();
+  let fallback = [];
+  let zoom = __ZOOM__;
+  const world = () => 256 * 2 ** zoom;
+  const clamp = (value, low, high) => Math.max(low, Math.min(high, value));
+  const wrap = (value, size) => (value % size + size) % size;
+  const projectX = lon => (lon + 180) / 360;
+  const projectY = lat => (1 - Math.asinh(Math.tan(clamp(lat, -85.0511, 85.0511) * Math.PI / 180)) / Math.PI) / 2;
+  let x = projectX(__LON__) * world();
+  let y = projectY(__LAT__) * world();
+  const centerTile = () => visible.get([zoom, Math.floor(x / 256), Math.floor(y / 256)].join('/'));
+  function inTver() {
+    return fallback.length > 0 && x >= projectX(35.72) * world() && x <= projectX(36.11) * world()
+      && y >= projectY(56.94) * world() && y <= projectY(56.78) * world();
+  }
+  function selectedPoint() {
+    const tile = centerTile();
+    if ((!tile || !tile.naturalWidth) && !inTver()) return null;
+    return [Math.atan(Math.sinh(Math.PI * (1 - 2 * y / world()))) * 180 / Math.PI,
+      wrap(x, world()) / world() * 360 - 180];
+  }
+  function drawFallback(left, top) {
+    const width = map.clientWidth;
+    const height = map.clientHeight;
+    if (canvas.width !== width || canvas.height !== height) {
+      canvas.width = width;
+      canvas.height = height;
+    }
+    pencil.clearRect(0, 0, width, height);
+    const scale = world();
+    for (const feature of fallback) {
+      const {points, west, south, east, north, style} = feature;
+      if (east * scale < left || west * scale > left + width ||
+          south * scale < top || north * scale > top + height) continue;
+      pencil.beginPath();
+      pencil.moveTo(points[0][0] * scale - left, points[0][1] * scale - top);
+      for (let i = 1; i < points.length; i++) {
+        pencil.lineTo(points[i][0] * scale - left, points[i][1] * scale - top);
+      }
+      if (style === 'water' || style === 'green') {
+        pencil.fillStyle = style === 'water' ? '#9ccbdd' : '#c9ddba';
+        pencil.fill();
+      } else {
+        pencil.strokeStyle = style === 'wide' ? '#c39f63' : '#faf9f3';
+        pencil.lineWidth = style === 'wide' ? 2.4 : 1.5;
+        pencil.lineCap = 'round';
+        pencil.lineJoin = 'round';
+        pencil.stroke();
+      }
+    }
+  }
+  function updateStatus() {
+    const tile = centerTile();
+    status.hidden = Boolean(tile && tile.naturalWidth);
+    status.textContent = inTver() ? 'Карта Твери · резервная подложка'
+      : tile && tile.complete ? 'Карта недоступна' : 'Загрузка карты…';
+  }
+  function render() {
+    x = wrap(x, world());
+    y = clamp(y, 0, world() - 1);
+    const left = x - map.clientWidth / 2;
+    const top = y - map.clientHeight / 2;
+    drawFallback(left, top);
+    const edge = 2 ** zoom;
+    const shown = new Set();
+    for (let tx = Math.floor(left / 256); tx * 256 < left + map.clientWidth; tx++) {
+      for (let ty = Math.max(0, Math.floor(top / 256)); ty < edge && ty * 256 < top + map.clientHeight; ty++) {
+        const key = [zoom, tx, ty].join('/');
+        shown.add(key);
+        let tile = visible.get(key);
+        if (!tile) {
+          tile = new Image();
+          tile.alt = '';
+          tile.onload = () => {
+            tile.classList.add('loaded');
+            updateStatus();
+          };
+          tile.onerror = updateStatus;
+          tile.src = ['https://tile.openstreetmap.org', zoom, wrap(tx, edge), ty + '.png'].join('/');
+          tiles.append(tile);
+          visible.set(key, tile);
+        }
+        tile.style.transform = 'translate(' + (tx * 256 - left) + 'px,' + (ty * 256 - top) + 'px)';
+      }
+    }
+    for (const [key, tile] of visible) if (!shown.has(key)) {
+      tile.remove();
+      visible.delete(key);
+    }
+    updateStatus();
+  }
+  function scale(delta) {
+    const previous = zoom;
+    zoom = clamp(zoom + delta, 4, 19);
+    x *= 2 ** (zoom - previous);
+    y *= 2 ** (zoom - previous);
+    render();
+  }
+  const [closer, farther] = document.querySelectorAll('button');
+  closer.onclick = () => scale(1);
+  farther.onclick = () => scale(-1);
+  let drag;
+  let frame = 0;
+  map.onpointerdown = event => {
+    if (drag || event.target.closest('button')) return;
+    drag = {id: event.pointerId, x: event.clientX, y: event.clientY, originX: x, originY: y, moved: false};
+    map.setPointerCapture(event.pointerId);
+  };
+  map.onpointermove = event => {
+    if (!drag || drag.id !== event.pointerId) return;
+    const dx = event.clientX - drag.x;
+    const dy = event.clientY - drag.y;
+    if (Math.hypot(dx, dy) > 5) drag.moved = true;
+    if (!drag.moved) return;
+    x = drag.originX - dx;
+    y = drag.originY - dy;
+    if (!frame) frame = requestAnimationFrame(() => {
+      frame = 0;
+      render();
+    });
+  };
+  map.onpointerup = event => {
+    if (!drag || drag.id !== event.pointerId) return;
+    if (!drag.moved) {
+      x += event.clientX - map.clientWidth / 2;
+      y += event.clientY - map.clientHeight / 2;
+      render();
+    }
+    drag = null;
+  };
+  map.onpointercancel = () => { drag = null; };
+  window.onresize = render;
+  render();
+  // The fallback uses the project's Tver road and landcover data.
+  fetch('/tver-map.json').then(response => response.json()).then(paths => {
+    fallback = paths.map(([style, coordinates]) => {
+      let west = 1, south = 0, east = 0, north = 1;
+      const points = coordinates.map(([lon, lat]) => {
+        const px = projectX(lon);
+        const py = projectY(lat);
+        west = Math.min(west, px);
+        east = Math.max(east, px);
+        north = Math.min(north, py);
+        south = Math.max(south, py);
+        return [px, py];
+      });
+      return {style, points, west, south, east, north};
+    });
+    render();
+  }).catch(updateStatus);
+</script>
+</html>

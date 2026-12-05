@@ -46,6 +46,7 @@ final class OrderScreens {
 
     void calendar() {
         app.homeHeader("Календарь", "Занятость прицепов по дням", null, null);
+        ui.action(app.page, "Полный календарь", false, () -> new MonthCalendar(app, this).open());
         List<JSONObject> visible = app.fleet.stream().filter(t -> t.optBoolean("active")).collect(java.util.stream.Collectors.toList());
         if (calendarStart != null && (visible.stream().noneMatch(t -> t.optInt("id") == calendarTrailer)
                 || bookedOn(calendarTrailer, calendarStart) != null)) clearCalendarSelection();
@@ -211,14 +212,22 @@ final class OrderScreens {
             if (order.optInt("trailer_id") != trailerId) continue;
             String status = text(order, "status");
             if (!status.equals("confirmed") && !status.equals("issued") && !status.equals("completed")) continue;
-            LocalDate start = BookingRules.occupiedFrom(date(order, "start_date"), text(order, "issued_at"));
-            LocalDate end = date(order, "end_date");
-            if (status.equals("issued") && end.isBefore(BookingRules.today())) end = BookingRules.today();
-            if (status.equals("completed") && !text(order, "return_date").isEmpty())
-                end = date(order, "return_date").minusDays(1);
-            if (!day.isBefore(start) && !day.isAfter(end)) return order;
+            if (!day.isBefore(occupiedStart(order)) && !day.isAfter(occupiedEnd(order))) return order;
         }
         return null;
+    }
+
+    static LocalDate occupiedStart(JSONObject order) {
+        return BookingRules.occupiedFrom(date(order, "start_date"), text(order, "issued_at"));
+    }
+
+    static LocalDate occupiedEnd(JSONObject order) {
+        LocalDate end = date(order, "end_date");
+        String state = text(order, "status");
+        if (state.equals("issued") && end.isBefore(BookingRules.today())) return BookingRules.today();
+        if (state.equals("completed") && !text(order, "return_date").isEmpty())
+            return date(order, "return_date").minusDays(1);
+        return end;
     }
 
     void orders() {
@@ -341,9 +350,24 @@ final class OrderScreens {
         RangePicker.open(app, null, null, (start, end) -> form(new JSONObject(), trailer, start, end));
     }
 
+    void createFromDay(LocalDate day, Runnable back) {
+        List<JSONObject> available = app.fleet.stream().filter(t -> t.optBoolean("active")
+            && bookedOn(t.optInt("id"), day) == null).collect(java.util.stream.Collectors.toList());
+        if (available.isEmpty()) { app.brief("На эту дату нет свободных прицепов."); return; }
+        pick(available, false, trailer -> form(new JSONObject(), trailer, day, day, back));
+    }
+
     void open(String id) { open(id, false); }
 
     void open(String id, boolean update) {
+        open(id, update, app::renderTab);
+    }
+
+    void openFromCalendar(String id, Runnable back) {
+        open(id, false, back);
+    }
+
+    private void open(String id, boolean update, Runnable back) {
         app.run(() -> {
             JSONObject data = (JSONObject) app.api.staff("/staff/order?id=" + id, null, null);
             if (update) app.orders = app.fetchOrders();
@@ -355,15 +379,15 @@ final class OrderScreens {
             if (text(order, "status").equals("pending")) {
                 JSONObject item = data.optJSONObject("trailer");
                 form(order, item == null ? app.trailer(order.optInt("trailer_id")) : item,
-                    date(order, "start_date"), date(order, "end_date"));
-            } else details(data, order);
+                    date(order, "start_date"), date(order, "end_date"), back);
+            } else details(data, order, back);
         });
     }
 
-    private void details(JSONObject data, JSONObject order) {
+    private void details(JSONObject data, JSONObject order, Runnable back) {
         String id = text(order, "id");
         boolean confirmed = text(order, "status").equals("confirmed");
-        app.screen("Карточка брони", app::renderTab, confirmed
+        app.screen("Карточка брони", back, confirmed
             ? () -> form(order, app.trailer(order.optInt("trailer_id")), date(order, "start_date"), date(order, "end_date")) : null);
         JSONObject trailer = data.optJSONObject("trailer");
         LinearLayout summary = ui.card(app.page, paid(order) ? ui.green : ui.red);
@@ -381,7 +405,8 @@ final class OrderScreens {
         LinearLayout messengers = ui.row();
         contacts.addView(messengers);
         for (BookingMedia.Messenger messenger : BookingMedia.Messenger.values()) {
-            TextView button = ui.chip(messenger.label, false, () -> app.media.menu(messenger, data, order));
+            TextView button = ui.chip(messenger.label, false,
+                () -> app.media.menu(messenger, data, order, () -> details(data, order, back)));
             var params = ui.weight();
             params.setMargins(0, ui.dp(8), ui.dp(3), 0);
             messengers.addView(button, params);
@@ -418,10 +443,16 @@ final class OrderScreens {
     }
 
     private void form(JSONObject order, JSONObject item, LocalDate initialStart, LocalDate initialEnd) {
+        String id = text(order, "id");
+        form(order, item, initialStart, initialEnd,
+            id.isEmpty() || text(order, "status").equals("pending") ? app::renderTab : () -> open(id));
+    }
+
+    private void form(JSONObject order, JSONObject item, LocalDate initialStart, LocalDate initialEnd, Runnable back) {
         boolean create = !order.has("id");
         boolean pending = text(order, "status").equals("pending");
         String title = create ? "Новая бронь" : pending ? "Подтверждение заявки" : "Редактирование брони";
-        app.screen(title, create || pending ? app::renderTab : () -> open(text(order, "id")), null);
+        app.screen(title, back, null);
         app.editing = true;
         LinearLayout card = ui.card(app.page);
         final JSONObject[] trailer = { item };
@@ -523,7 +554,7 @@ final class OrderScreens {
         app.orderGroup = "pending";
     }
 
-    private static String status(JSONObject order) {
+    static String status(JSONObject order) {
         return switch (text(order, "status")) {
             case "pending" -> "Ожидает подтверждения";
             case "issued" -> "Выдан";

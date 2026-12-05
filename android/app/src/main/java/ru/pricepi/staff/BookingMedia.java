@@ -10,8 +10,12 @@ import android.graphics.BitmapFactory;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.net.Uri;
+import android.text.InputType;
 import android.util.Base64;
+import android.view.Gravity;
 import android.view.View;
+import android.widget.EditText;
+import android.widget.HorizontalScrollView;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 
@@ -26,6 +30,7 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.net.HttpURLConnection;
 import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.function.Consumer;
@@ -37,13 +42,22 @@ import static ru.pricepi.staff.StaffApi.text;
 
 final class BookingMedia {
     static final int CHOOSE_IMAGE = 106;
+    static final int CHOOSE_ATTACHMENTS = 107;
     static final String DEFAULT_TEMPLATE = "Прицеп № {number}\nДаты аренды: {dates}\nСтоимость: {total}\n{address}\n{instructions}";
     private static final Pattern TEMPLATE_FIELD = Pattern.compile("\\{(number|dates|total|address|instructions)\\}");
     private static final int IMAGE_LIMIT = 1_800_000;
     private final MainActivity app;
+    private final PhotoCache cache;
     private final ExecutorService pictures = Executors.newFixedThreadPool(2);
-    private Consumer<String> uploadCompleted;
+    private Consumer<Upload> uploadCompleted;
+    private Consumer<List<Uri>> attachmentsCompleted;
     private boolean uploadPrivate;
+
+    record Upload(String key, Uri uri) {}
+    record Photo(String key, MainActivity.Job<String> address, Uri uri) {
+        static Photo remote(String key, MainActivity.Job<String> address) { return new Photo(key, address, null); }
+        static Photo local(Uri uri) { return new Photo(null, null, uri); }
+    }
 
     enum Messenger {
         MAX("MAX", "ru.oneme.app"),
@@ -55,10 +69,18 @@ final class BookingMedia {
         Messenger(String label, String... packages) { this.label = label; this.packages = packages; }
     }
 
-    BookingMedia(MainActivity app) { this.app = app; }
+    BookingMedia(MainActivity app) { this.app = app; cache = new PhotoCache(app.getCacheDir()); }
     void close() { pictures.shutdownNow(); }
 
-    void select(boolean privateImage, Consumer<String> selected) {
+    void clearPrivateData() {
+        uploadCompleted = null;
+        attachmentsCompleted = null;
+        cache.clearPrivate();
+        File[] files = new File(app.getCacheDir(), "booking-photos").listFiles();
+        if (files != null) for (File file : files) file.delete();
+    }
+
+    void select(boolean privateImage, Consumer<Upload> selected) {
         if (app.busy) return;
         Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT).setType("image/*").addCategory(Intent.CATEGORY_OPENABLE);
         uploadCompleted = selected;
@@ -68,35 +90,65 @@ final class BookingMedia {
     }
 
     void picked(Uri image) {
-        Consumer<String> completed = uploadCompleted;
-        if (completed == null) return;
+        Consumer<Upload> completed = uploadCompleted;
         uploadCompleted = null;
+        if (completed == null || image == null) return;
         boolean privateImage = uploadPrivate;
         app.run(() -> {
             byte[] original = StaffApi.read(app.getContentResolver().openInputStream(image), 32_000_000);
             byte[] bytes = jpeg(original);
             JSONObject request = json("format", "jpeg", "data", Base64.encodeToString(bytes, Base64.NO_WRAP),
                 "private", privateImage);
-            return text((JSONObject) app.api.staff("/staff/photos", request, null), "key");
+            return new Upload(text((JSONObject) app.api.staff("/staff/photos", request, null), "key"), image);
         }, completed);
+    }
+
+    private void chooseAttachments(Consumer<List<Uri>> selected) {
+        if (app.busy) return;
+        attachmentsCompleted = selected;
+        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT).setType("image/*")
+            .addCategory(Intent.CATEGORY_OPENABLE).putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+        try { app.startActivityForResult(intent, CHOOSE_ATTACHMENTS); }
+        catch (ActivityNotFoundException unavailable) {
+            attachmentsCompleted = null;
+            app.brief("Выбор файлов недоступен.");
+        }
+    }
+
+    void pickedAttachments(Intent data) {
+        Consumer<List<Uri>> selected = attachmentsCompleted;
+        attachmentsCompleted = null;
+        if (selected == null || data == null) return;
+        List<Uri> images = new ArrayList<>();
+        ClipData clip = data.getClipData();
+        if (clip != null) for (int i = 0; i < clip.getItemCount(); i++) {
+            Uri image = clip.getItemAt(i).getUri();
+            if (image != null) images.add(image);
+        }
+        else if (data.getData() != null) images.add(data.getData());
+        selected.accept(images);
     }
 
     void preview(LinearLayout card, String address) {
         if (address.isEmpty()) return;
-        preview(card, () -> address, false);
+        preview(card, Photo.remote(address, () -> address), false);
     }
 
-    void preview(LinearLayout card, MainActivity.Job<String> address, boolean showError) {
+    void preview(LinearLayout card, Photo photo, boolean showError) {
+        preview(card, photo, showError, 150, ImageView.ScaleType.CENTER_CROP, "Фото прицепа");
+    }
+
+    private void preview(LinearLayout card, Photo photo, boolean showError, int height, ImageView.ScaleType scale, String description) {
         ImageView image = new ImageView(app);
         image.setVisibility(View.GONE);
-        image.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        image.setScaleType(scale);
         image.setBackground(app.ui.shape(app.ui.tint, 0, 12));
         image.setClipToOutline(true);
-        image.setContentDescription("Фото прицепа");
-        card.addView(image, new LinearLayout.LayoutParams(-1, app.ui.dp(150)));
+        image.setContentDescription(description);
+        card.addView(image, new LinearLayout.LayoutParams(-1, app.ui.dp(height)));
         pictures.execute(() -> {
             try {
-                byte[] bytes = download(address.run());
+                byte[] bytes = bytes(photo);
                 Bitmap bitmap = decode(bytes, 700);
                 app.runOnUiThread(() -> {
                     if (!image.isAttachedToWindow()) return;
@@ -111,15 +163,22 @@ final class BookingMedia {
         });
     }
 
+    private byte[] bytes(Photo photo) throws Exception {
+        if (photo.uri() != null) return StaffApi.read(app.getContentResolver().openInputStream(photo.uri()), 32_000_000);
+        return cache.read(photo.key(), () -> download(photo.address().run()));
+    }
+
     void dial(String phone) {
         if (!launch(new Intent(Intent.ACTION_DIAL, Uri.fromParts("tel", phone, null)))) app.brief("Приложение телефона недоступно.");
     }
 
-    void menu(Messenger messenger, JSONObject data, JSONObject order) {
+    void menu(Messenger messenger, JSONObject data, JSONObject order, Runnable back) {
         new AlertDialog.Builder(app).setTitle(messenger.label)
             .setItems(new String[]{"Открыть переписку", "Отправить данные о брони"}, (d, choice) -> {
                 if (choice == 0) openChat(messenger, text(order, "phone"), "");
-                else share(messenger, data, order);
+                else if (messenger == Messenger.MAX) {
+                    app.run(() -> freshOrder(order), fresh -> composeMax(fresh, back));
+                } else share(messenger, data, order);
             }).show();
     }
 
@@ -152,16 +211,32 @@ final class BookingMedia {
             .setType("text/plain").putExtra(Intent.EXTRA_TEXT, draft));
     }
 
-    private static ArrayList<String> photoAddresses(JSONObject data, JSONObject trailer) {
-        ArrayList<String> addresses = new ArrayList<>();
+    private JSONObject freshOrder(JSONObject order) throws Exception {
+        return (JSONObject) app.api.staff("/staff/order?id=" + text(order, "id"), null, null);
+    }
+
+    private List<Photo> photos(JSONObject data, JSONObject trailer, MainActivity.Job<JSONObject> refresh) {
+        List<Photo> photos = new ArrayList<>();
         String main = text(trailer, "photo_url");
-        if (!main.isEmpty()) addresses.add(main);
+        if (!main.isEmpty()) photos.add(Photo.remote(main, () -> main));
         JSONArray extra = data.optJSONArray("photos");
+        JSONArray keys = trailer.optJSONArray("extra_photos");
         if (extra != null) for (int i = 0; i < extra.length(); i++) {
             String address = extra.optString(i, "");
-            if (!address.isEmpty()) addresses.add(address);
+            if (address.isEmpty()) continue;
+            String key = keys == null ? "" : keys.optString(i, "");
+            String cacheKey = "private:" + (key.isEmpty() ? Uri.parse(address).getPath() : key);
+            photos.add(Photo.remote(cacheKey, () -> {
+                if (refresh == null || key.isEmpty()) return address;
+                JSONObject fresh = refresh.run();
+                JSONArray freshKeys = fresh.getJSONObject("trailer").getJSONArray("extra_photos");
+                for (int j = 0; j < freshKeys.length(); j++) {
+                    if (key.equals(freshKeys.optString(j))) return fresh.getJSONArray("photos").getString(j);
+                }
+                throw new IOException("invalid_image");
+            }));
         }
-        return addresses;
+        return photos;
     }
 
     private String bookingMessage(JSONObject data, JSONObject order, JSONObject trailer) {
@@ -190,57 +265,116 @@ final class BookingMedia {
         return message.toString();
     }
 
-    private record ShareDraft(String phone, String message, ArrayList<Uri> photos) {}
-
     private void share(Messenger messenger, JSONObject data, JSONObject order) {
         JSONObject trailer = data.optJSONObject("trailer");
         if (trailer == null) return;
         String phone = text(order, "phone");
         String draft = bookingMessage(data, order, trailer);
-        if (messenger != Messenger.MAX && photoAddresses(data, trailer).isEmpty()) {
+        if (photos(data, trailer, null).isEmpty()) {
             openChat(messenger, phone, draft);
             return;
         }
 
         app.run(() -> {
-            // Reload the booking to get the current photos and fresh signed URLs.
-            JSONObject fresh = (JSONObject) app.api.staff("/staff/order?id=" + text(order, "id"), null, null);
-            JSONObject freshTrailer = fresh.getJSONObject("trailer");
-            ArrayList<Uri> photos = stage(photoAddresses(fresh, freshTrailer));
-            if (messenger != Messenger.MAX) return new ShareDraft(phone, draft, photos);
-            JSONObject freshOrder = fresh.getJSONObject("order");
-            return new ShareDraft(text(freshOrder, "phone"), bookingMessage(fresh, freshOrder, freshTrailer), photos);
-        }, prepared -> shareIntent(messenger, prepared.phone(), prepared.message(), prepared.photos()));
+            JSONObject fresh = freshOrder(order);
+            return stage(photos(fresh, fresh.getJSONObject("trailer"), null));
+        }, prepared -> shareIntent(messenger, phone, draft, prepared));
     }
 
-    private ArrayList<Uri> stage(ArrayList<String> addresses) throws IOException {
+    private void composeMax(JSONObject data, Runnable back) {
+        JSONObject order = data.optJSONObject("order");
+        JSONObject trailer = data.optJSONObject("trailer");
+        if (order == null || trailer == null) return;
+        List<Photo> selected = new ArrayList<>(photos(data, trailer, null));
+        app.screen("Сообщение в MAX", back, null);
+        app.editing = true;
+        LinearLayout card = app.ui.card(app.page);
+        app.ui.title(card, "Получатель · " + text(order, "phone"), 18);
+        HorizontalScrollView strip = new HorizontalScrollView(app);
+        LinearLayout attachments = app.ui.row();
+        attachments.setGravity(Gravity.TOP);
+        strip.addView(attachments);
+        card.addView(strip);
+        drawAttachments(attachments, selected);
+        app.ui.action(card, "Добавить фото", false, () -> chooseAttachments(images -> {
+            if (!attachments.isAttachedToWindow()) return;
+            for (Uri image : images) {
+                Photo photo = Photo.local(image);
+                if (!selected.contains(photo)) selected.add(photo);
+            }
+            drawAttachments(attachments, selected);
+        }));
+        EditText message = app.ui.field(card, "Текст сообщения", bookingMessage(data, order, trailer),
+            InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES,
+            Integer.MAX_VALUE);
+        message.setMinLines(4);
+        app.ui.action(card, "Отправить", true, () -> {
+            String draft = message.getText().toString();
+            List<Photo> snapshot = new ArrayList<>(selected);
+            if (snapshot.isEmpty() && draft.trim().isEmpty()) {
+                app.showError("Добавьте текст или фото.");
+                return;
+            }
+            app.hideKeyboard(message);
+            app.run(() -> {
+                JSONObject[] refreshed = new JSONObject[1];
+                List<Photo> current = photos(data, trailer, () -> {
+                    if (refreshed[0] == null) refreshed[0] = freshOrder(order);
+                    return refreshed[0];
+                });
+                snapshot.replaceAll(photo -> photo.key() == null ? photo : current.stream()
+                    .filter(candidate -> photo.key().equals(candidate.key())).findFirst().orElse(photo));
+                return stage(snapshot);
+            }, streams -> shareMax(draft, streams));
+        });
+        app.ui.action(card, "Отменить", false, () -> { if (!app.busy) back.run(); });
+    }
+
+    private void drawAttachments(LinearLayout attachments, List<Photo> selected) {
+        attachments.removeAllViews();
+        for (int i = 0; i < selected.size(); i++) {
+            Photo photo = selected.get(i);
+            LinearLayout tile = app.ui.column();
+            var size = new LinearLayout.LayoutParams(app.ui.dp(124), -2);
+            size.setMarginEnd(app.ui.dp(6));
+            attachments.addView(tile, size);
+            preview(tile, photo, true, 92, ImageView.ScaleType.FIT_CENTER, "Вложение " + (i + 1));
+            app.ui.action(tile, "Убрать " + (i + 1), false, () -> {
+                if (app.busy) return;
+                selected.remove(photo);
+                drawAttachments(attachments, selected);
+            });
+        }
+    }
+
+    private ArrayList<Uri> stage(List<Photo> photos) throws Exception {
         ArrayList<Uri> streams = new ArrayList<>();
-        if (addresses.isEmpty()) return streams;
+        if (photos.isEmpty()) return streams;
         File directory = new File(app.getCacheDir(), "booking-photos");
         if (!directory.exists() && !directory.mkdirs()) throw new IOException("file_not_available");
         File[] old = directory.listFiles();
         if (old != null) for (File file : old) {
             if (file.lastModified() < System.currentTimeMillis() - 3_600_000) file.delete();
         }
-        for (String address : addresses) {
-            byte[] bytes = jpeg(download(address));
-            File file = File.createTempFile("trailer-", ".jpg", directory);
-            try (FileOutputStream stream = new FileOutputStream(file)) { stream.write(bytes); }
-            streams.add(FileProvider.getUriForFile(app, app.getPackageName() + ".photos", file));
+        List<File> staged = new ArrayList<>();
+        try {
+            for (Photo photo : photos) {
+                byte[] bytes = jpeg(bytes(photo));
+                File file = File.createTempFile("trailer-", ".jpg", directory);
+                staged.add(file);
+                try (FileOutputStream stream = new FileOutputStream(file)) { stream.write(bytes); }
+                streams.add(FileProvider.getUriForFile(app, app.getPackageName() + ".photos", file));
+            }
+        } catch (Exception failure) {
+            for (File file : staged) file.delete();
+            throw failure;
         }
         return streams;
     }
 
     private void shareIntent(Messenger messenger, String phone, String text, ArrayList<Uri> streams) {
         if (streams.isEmpty()) { openChat(messenger, phone, text); return; }
-        Intent share = new Intent(streams.size() == 1 ? Intent.ACTION_SEND : Intent.ACTION_SEND_MULTIPLE)
-            .setType("image/jpeg").putExtra(Intent.EXTRA_TEXT, text)
-            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
-        if (streams.size() == 1) share.putExtra(Intent.EXTRA_STREAM, streams.get(0));
-        else share.putParcelableArrayListExtra(Intent.EXTRA_STREAM, streams);
-        ClipData clip = ClipData.newUri(app.getContentResolver(), "Фотографии прицепа", streams.get(0));
-        for (int i = 1; i < streams.size(); i++) clip.addItem(new ClipData.Item(streams.get(i)));
-        share.setClipData(clip);
+        Intent share = imageShare(text, streams);
         copy("Данные брони", text);
         for (String packageName : messenger.packages) {
             if (launch(new Intent(share).setPackage(packageName))) {
@@ -251,6 +385,27 @@ final class BookingMedia {
         new AlertDialog.Builder(app).setMessage(messenger.label + " не принимает эти вложения.")
             .setNegativeButton("Отмена", null)
             .setPositiveButton("Открыть чат с текстом", (d, w) -> openChat(messenger, phone, text)).show();
+    }
+
+    private void shareMax(String text, ArrayList<Uri> streams) {
+        Intent share = streams.isEmpty()
+            ? new Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, text)
+            : imageShare(text, streams);
+        if (!launch(share.setPackage(Messenger.MAX.packages[0]))) {
+            app.showError("MAX не установлен или не принимает выбранные вложения.");
+        }
+    }
+
+    private Intent imageShare(String text, ArrayList<Uri> streams) {
+        Intent share = new Intent(streams.size() == 1 ? Intent.ACTION_SEND : Intent.ACTION_SEND_MULTIPLE)
+            .setType("image/jpeg").putExtra(Intent.EXTRA_TEXT, text)
+            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        if (streams.size() == 1) share.putExtra(Intent.EXTRA_STREAM, streams.get(0));
+        else share.putParcelableArrayListExtra(Intent.EXTRA_STREAM, streams);
+        ClipData clip = ClipData.newUri(app.getContentResolver(), "Фотографии прицепа", streams.get(0));
+        for (int i = 1; i < streams.size(); i++) clip.addItem(new ClipData.Item(streams.get(i)));
+        share.setClipData(clip);
+        return share;
     }
 
     private void copy(String label, String value) {

@@ -88,7 +88,10 @@ public final class MainActivity extends Activity {
         if (api.hasSession()) {
             renderTab();
             refresh(true);
-        } else login();
+        } else {
+            media.clearPrivateData();
+            login();
+        }
     }
 
     @Override protected void onStart() {
@@ -400,6 +403,7 @@ public final class MainActivity extends Activity {
         loaded = false;
         push.signedOut();
         fleetScreens.clearPrivateData();
+        media.clearPrivateData();
         analytics.clear();
         bookings.clearPrivateData();
         login();
@@ -466,8 +470,7 @@ public final class MainActivity extends Activity {
     @Override protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
         if (requestCode == AppUpdates.ALLOW_INSTALL) fleetScreens.resumeUpdate();
-        if (requestCode == BookingMedia.CHOOSE_IMAGE && resultCode == RESULT_OK && data != null && data.getData() != null) {
-            media.picked(data.getData());
-        }
+        if (requestCode == BookingMedia.CHOOSE_IMAGE) media.picked(resultCode == RESULT_OK && data != null ? data.getData() : null);
+        if (requestCode == BookingMedia.CHOOSE_ATTACHMENTS) media.pickedAttachments(resultCode == RESULT_OK ? data : null);
     }
 }
