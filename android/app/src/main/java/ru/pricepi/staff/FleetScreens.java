@@ -250,6 +250,7 @@ final class FleetScreens {
         }));
         LinearLayout after = ui.card(app.page);
         ui.title(after, "После бронирования", 19);
+        EditText instructions = input(after, "Доп. информация по прицепу", trailer, "trailer_instructions", PARAGRAPH, 4000);
         ui.label(after, "Дополнительные фотографии");
         List<EditablePhoto> photos = new ArrayList<>();
         JSONArray original = trailer.optJSONArray("extra_photos");
@@ -282,6 +283,7 @@ final class FleetScreens {
                     "number", plate, "point_id", point[0].optInt("id"), "rate", tariff,
                     "length_cm", valid(length, 1, 3000), "width_cm", valid(width, 1, 500), "height_cm", optionalHeight,
                     "capacity_kg", valid(capacity, 1, 10000), "calendar_color", color[0] == defaultColor ? null : color[0],
+                    "trailer_instructions", value(instructions),
                     "main_photo", main[0].isEmpty() ? null : main[0],
                     "extra_photos", new JSONArray(photos.stream().map(EditablePhoto::key).collect(java.util.stream.Collectors.toList())));
                 mutate(body, app::renderTab);
@@ -353,7 +355,7 @@ final class FleetScreens {
             return;
         }
         ui.label(settings, "Подстановки: {number} — номер прицепа, {dates} — даты аренды, {total} — стоимость, " +
-            "{address} — адрес, {instructions} — инструкции. Если адрес и инструкции отсутствуют в шаблоне, " +
+            "{address} — адрес, {instructions} — инструкции точки и прицепа. Если адрес и инструкции отсутствуют в шаблоне, " +
             "они добавятся в конец сообщения.");
         EditText common = ui.field(settings, "Текст сообщения", template, PARAGRAPH, 5000);
         ui.action(settings, "Сохранить шаблон", true, () -> {
