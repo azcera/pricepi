@@ -20,7 +20,11 @@ public final class BookingRulesTest {
         require("1450.25".equals(BookingRules.rublesInput(145025)), "Existing tariff in rubles");
         require(today.equals(BookingRules.occupiedFrom(today.plusDays(2), "2026-11-30T22:00:00+00:00")),
             "An early pickup starts occupancy on its Moscow date");
-        System.out.println("14 booking rule assertions passed");
+        int[] calendar = {0, 7, 7, 7, 7, 9, 9, 0};
+        require(BookingRules.calendarRunEnd(calendar, 1) == 5, "A multi-day booking has one end across viewport boundaries");
+        require(BookingRules.calendarRunEnd(calendar, 5) == 7, "Adjacent bookings have separate bounds");
+        require(BookingRules.calendarRunEnd(calendar, 7) == 8, "The final day ends at the calendar boundary");
+        System.out.println("17 booking rule assertions passed");
     }
 
     private static void require(boolean valid, String message) {

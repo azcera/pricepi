@@ -79,11 +79,13 @@ public final class BookingPush extends FirebaseMessagingService {
 
     static void syncOrders(Context context, List<JSONObject> orders, String incomingId) {
         if (!BuildConfig.PUSH_CONFIGURED || !canNotify(context)) return;
+        List<JSONObject> eligible = orders.stream().filter(order -> order.optBoolean("notify", true))
+            .collect(java.util.stream.Collectors.toList());
         NotificationManager manager = channel(context);
-        int count = pendingCount(orders);
+        int count = pendingCount(eligible);
         String firstId = "";
         boolean alert = false;
-        for (JSONObject order : orders) {
+        for (JSONObject order : eligible) {
             if (!isPending(order)) continue;
             String id = order.optString("id");
             if (firstId.isEmpty()) firstId = id;
@@ -104,7 +106,7 @@ public final class BookingPush extends FirebaseMessagingService {
             for (var active : activeNotices) {
                 if (active.getId() != ORDERS_NOTICE || active.getNotification().number != count) continue;
                 String shownId = active.getNotification().extras.getString(NOTICE_ORDER, "");
-                if (orders.stream().anyMatch(order -> isPending(order) && shownId.equals(order.optString("id")))) return;
+                if (eligible.stream().anyMatch(order -> isPending(order) && shownId.equals(order.optString("id")))) return;
             }
         }
         showOrders(context, manager, count, alert ? incomingId : firstId, alert);

@@ -173,8 +173,8 @@ public final class MainActivity extends Activity {
             loaded = true;
             updateOrdersBadge();
             if (!detail) {
-                if (visible || selected.equals("Календарь") && (ordersChanged || fleetChanged)
-                    || selected.equals("Прицепы") && fleetChanged) renderTab();
+                if (visible || selected.equals("Прицепы") && fleetChanged) renderTab();
+                else if (selected.equals("Календарь") && (ordersChanged || fleetChanged)) bookings.refreshCalendar();
                 else if (selected.equals("Заказы") && ordersChanged) bookings.refreshOrderList();
             }
             openIncoming();
@@ -332,7 +332,10 @@ public final class MainActivity extends Activity {
             if (busy) pullRefresh.setRefreshing(false);
             else refresh(true);
         });
-        if (action == null) return;
+        if (action != null) addButton(action, onAction);
+    }
+
+    void addButton(String action, Runnable onAction) {
         var create = ui.iconButton(R.drawable.ic_add, action, 22, true, () -> {
             if (!busy) onAction.run();
         });
@@ -343,6 +346,15 @@ public final class MainActivity extends Activity {
         position.bottomMargin = ui.dp(16);
         content.addView(create, position);
         page.setPadding(ui.dp(16), ui.dp(12), ui.dp(16), ui.dp(80));
+    }
+
+    void overlayAboveMenu(View action) {
+        action.setElevation(ui.dp(6));
+        var position = new FrameLayout.LayoutParams(-2, -2,
+            android.view.Gravity.BOTTOM | android.view.Gravity.CENTER_HORIZONTAL);
+        position.bottomMargin = ui.dp(16);
+        content.addView(action, position);
+        page.setPadding(page.getPaddingLeft(), page.getPaddingTop(), page.getPaddingRight(), ui.dp(68));
     }
 
     void showError(String message) {

@@ -30,15 +30,35 @@ final class FleetScreens {
     private final MainActivity app;
     private final Ui ui;
     private final AppUpdates updates;
+    private final PointScreens points;
+    private int pointFilter;
+    private String pointFilterLabel = "";
     private String template;
 
-    FleetScreens(MainActivity app) { this.app = app; ui = app.ui; updates = new AppUpdates(app); }
+    FleetScreens(MainActivity app) {
+        this.app = app;
+        ui = app.ui;
+        updates = new AppUpdates(app);
+        points = new PointScreens(app);
+    }
 
     void fleet() {
         boolean admin = app.api.isAdmin();
-        app.homeHeader("Прицепы", "Каталог и условия аренды", admin ? "Добавить прицеп" : null, () -> edit(new JSONObject()));
-        if (app.fleet.isEmpty()) ui.label(app.page, app.loaded ? "В парке пока нет прицепов." : "Загружаем парк…");
-        for (JSONObject trailer : app.fleet) {
+        app.homeHeader("Прицепы", "Каталог и условия аренды", admin ? "Добавить прицеп" : null, () -> choosePoints(new JSONObject()));
+        if (admin) ui.action(app.page, "Точки", false, points::open);
+        ui.action(app.page, pointFilter == 0 ? "Все точки выдачи" : pointFilterLabel, false, this::filterPoints);
+        ui.space(app.page, 10);
+        List<JSONObject> visible = app.fleet.stream().filter(trailer -> pointFilter == 0 || trailer.optInt("point_id") == pointFilter)
+            .collect(java.util.stream.Collectors.toList());
+        if (visible.isEmpty()) ui.label(app.page, !app.loaded ? "Загружаем парк…" :
+            pointFilter == 0 ? "В парке пока нет прицепов." : "На этой точке пока нет прицепов.");
+        String group = "";
+        for (JSONObject trailer : visible) {
+            String owner = text(trailer, "owner_id");
+            if (app.api.isSuperAdmin() && !owner.equals(group)) {
+                ui.title(app.page, text(trailer, "owner_label"), 17);
+                group = owner;
+            }
             var card = ui.card(app.page);
             gallery(card, trailer);
             ui.title(card, "Прицеп № " + text(trailer, "number"), 20);
@@ -49,9 +69,42 @@ final class FleetScreens {
             if (admin) {
                 ui.label(card, text(trailer, "address"));
                 circulation(card, trailer, active);
-                ui.action(card, "Редактировать", false, () -> edit(trailer));
+                ui.action(card, "Редактировать", false, () -> choosePoints(trailer));
             }
         }
+    }
+
+    private void filterPoints() {
+        points.fetch(available -> {
+            String[] labels = new String[available.size() + 1];
+            labels[0] = "Все точки выдачи";
+            int current = 0;
+            for (int i = 0; i < available.size(); i++) {
+                JSONObject point = available.get(i);
+                String owner = text(point, "owner_label");
+                labels[i + 1] = text(point, "address") + (owner.isEmpty() ? "" : " · " + owner);
+                if (point.optInt("id") == pointFilter) current = i + 1;
+            }
+            new AlertDialog.Builder(app).setTitle("Точка выдачи").setSingleChoiceItems(labels, current, (d, index) -> {
+                pointFilter = index == 0 ? 0 : available.get(index - 1).optInt("id");
+                pointFilterLabel = labels[index];
+                d.dismiss();
+                app.renderTab();
+            }).setNegativeButton("Отмена", null).show();
+        });
+    }
+
+    private void choosePoints(JSONObject trailer) {
+        points.fetch(available -> {
+            List<JSONObject> choices = available.stream().filter(point -> !app.api.isSuperAdmin() ||
+                (trailer.has("id") ? text(trailer, "owner_id").equals(text(point, "owner_id")) : point.optBoolean("owner_self")))
+                .collect(java.util.stream.Collectors.toList());
+            if (choices.isEmpty()) {
+                app.showError("Сначала добавьте точку выдачи в разделе «Точки».");
+                return;
+            }
+            edit(trailer, choices);
+        });
     }
 
     @SuppressLint("ClickableViewAccessibility") // Each photo is also reachable via its indicator.
@@ -147,35 +200,39 @@ final class FleetScreens {
         });
     }
 
-    private void edit(JSONObject trailer) {
+    private void edit(JSONObject trailer, List<JSONObject> available) {
         boolean existing = trailer.has("id");
         app.screen(existing ? "Редактирование прицепа" : "Новый прицеп", app::renderTab, null);
+        app.editing = true;
         LinearLayout listing = ui.card(app.page);
         ui.title(listing, "Данные для сайта", 20);
         EditText number = input(listing, "Номер прицепа", trailer, "number", WORDS, 32);
-        EditText address = input(listing, "Адрес выдачи", trailer, "address", WORDS, 500);
         EditText rate = ui.field(listing, "Цена за сутки, ₽",
             existing ? BookingRules.rublesInput(trailer.optInt("rate")) : "",
             NUMBER | InputType.TYPE_NUMBER_FLAG_DECIMAL, 12);
-        PickupMap.Point[] locationPoint = { existing
-            ? new PickupMap.Point(trailer.optDouble("latitude"), trailer.optDouble("longitude")) : null };
-        TextView[] mapButton = new TextView[1];
-        mapButton[0] = ui.action(listing, existing ? "Изменить точку на карте" : "Выбрать точку на карте", false,
-            () -> PickupMap.open(app, locationPoint[0], point -> {
-                locationPoint[0] = point;
-                mapButton[0].setText("Точка выбрана · изменить");
-            }));
+        JSONObject[] point = {available.stream().filter(item -> item.optInt("id") == trailer.optInt("point_id"))
+            .findFirst().orElse(available.size() == 1 ? available.get(0) : null)};
+        String[] addresses = available.stream().map(item -> text(item, "address")).toArray(String[]::new);
+        TextView[] pointButton = new TextView[1];
+        pointButton[0] = ui.action(listing, point[0] == null ? "Выбрать точку выдачи" : text(point[0], "address"), false, () ->
+            new AlertDialog.Builder(app).setTitle("Точка выдачи").setItems(addresses, (d, i) -> {
+                point[0] = available.get(i);
+                pointButton[0].setText(addresses[i]);
+            }).show());
         EditText length = input(listing, "Длина, см", trailer, "length_cm", NUMBER, 4);
         EditText width = input(listing, "Ширина, см", trailer, "width_cm", NUMBER, 3);
         EditText height = input(listing, "Высота, см (необязательно)", trailer, "height_cm", NUMBER, 3);
         EditText capacity = input(listing, "Грузоподъёмность, кг", trailer, "capacity_kg", NUMBER, 5);
-        String[] suspension = { text(trailer, "suspension").equals("torsion") ? "torsion" : "spring" };
-        TextView[] suspensionButton = new TextView[1];
-        suspensionButton[0] = ui.action(listing, suspensionLabel(suspension[0]), false, () ->
-            new AlertDialog.Builder(app).setTitle("Подвеска").setItems(new String[]{"Рессорная", "Торсионная"}, (d, i) -> {
-                suspension[0] = i == 0 ? "spring" : "torsion";
-                suspensionButton[0].setText(suspensionLabel(suspension[0]));
-            }).show());
+        String[] colors = MonthCalendar.COLOR_NAMES;
+        int defaultColor = colors.length - 1;
+        int[] color = {trailer.optInt("calendar_color", defaultColor)};
+        TextView[] colorButton = new TextView[1];
+        colorButton[0] = ui.action(listing, "Цвет в календаре · " + colors[color[0]], false, () ->
+            new AlertDialog.Builder(app).setTitle("Цвет прицепа").setSingleChoiceItems(colors, color[0], (d, i) -> {
+                color[0] = i;
+                colorButton[0].setText("Цвет в календаре · " + colors[i]);
+                d.dismiss();
+            }).setNegativeButton("Отмена", null).show());
 
         LinearLayout media = ui.card(app.page);
         ui.title(media, "Основное фото", 19);
@@ -184,7 +241,8 @@ final class FleetScreens {
         app.media.preview(mainPreview, text(trailer, "photo_url"));
         String[] main = { text(trailer, "main_photo") };
         TextView mainState = ui.label(media, main[0].isEmpty() ? "Фото нужно для публикации на сайте." : "Фото добавлено");
-        ui.action(media, "Выбрать основное фото", false, () -> app.media.select(false, uploaded -> {
+        String owner = text(trailer, "owner_id");
+        ui.action(media, "Выбрать основное фото", false, () -> app.media.select(false, owner, uploaded -> {
             main[0] = uploaded.key();
             mainPreview.removeAllViews();
             app.media.preview(mainPreview, BookingMedia.Photo.local(uploaded.uri()), true);
@@ -192,7 +250,6 @@ final class FleetScreens {
         }));
         LinearLayout after = ui.card(app.page);
         ui.title(after, "После бронирования", 19);
-        EditText instructions = input(after, "Информация для клиента (необязательно)", trailer, "instructions", PARAGRAPH, 4000);
         ui.label(after, "Дополнительные фотографии");
         List<EditablePhoto> photos = new ArrayList<>();
         JSONArray original = trailer.optJSONArray("extra_photos");
@@ -206,33 +263,30 @@ final class FleetScreens {
         draw.run();
         ui.action(after, "Добавить дополнительное фото", false, () -> {
             if (photos.size() >= 8) { app.brief("Можно добавить до восьми фото."); return; }
-            app.media.select(true, uploaded -> {
+            app.media.select(true, owner, uploaded -> {
                 photos.add(new EditablePhoto(uploaded.key(), BookingMedia.Photo.local(uploaded.uri())));
                 draw.run();
             });
         });
         ui.action(app.page, existing ? "Сохранить прицеп" : "Создать черновик", true, () -> {
-            PickupMap.Point point = locationPoint[0];
-            if (point == null || !point.valid()) {
-                app.showError("Выберите точку выдачи на карте.");
+            if (point[0] == null) {
+                app.showError("Выберите точку выдачи.");
                 return;
             }
             try {
-                String plate = value(number), location = value(address);
+                String plate = value(number);
                 int tariff = BookingRules.kopecks(value(rate));
-                if (plate.isEmpty() || location.isEmpty() || tariff == 0) throw new IllegalArgumentException();
+                if (plate.isEmpty() || tariff == 0) throw new IllegalArgumentException();
                 Integer optionalHeight = value(height).isEmpty() ? null : valid(height, 1, 600);
                 JSONObject body = json("action", existing ? "edit" : "create", "id", trailer.optInt("id"),
-                    "number", plate, "address", location, "rate", tariff,
-                    "latitude", point.latitude(), "longitude", point.longitude(),
+                    "number", plate, "point_id", point[0].optInt("id"), "rate", tariff,
                     "length_cm", valid(length, 1, 3000), "width_cm", valid(width, 1, 500), "height_cm", optionalHeight,
-                    "capacity_kg", valid(capacity, 1, 10000), "suspension", suspension[0],
+                    "capacity_kg", valid(capacity, 1, 10000), "calendar_color", color[0] == defaultColor ? null : color[0],
                     "main_photo", main[0].isEmpty() ? null : main[0],
-                    "extra_photos", new JSONArray(photos.stream().map(EditablePhoto::key).collect(java.util.stream.Collectors.toList())),
-                    "instructions", value(instructions));
+                    "extra_photos", new JSONArray(photos.stream().map(EditablePhoto::key).collect(java.util.stream.Collectors.toList())));
                 mutate(body, app::renderTab);
             } catch (IllegalArgumentException invalid) {
-                app.showError("Проверьте номер, адрес, размеры, грузоподъёмность и тариф.");
+                app.showError("Проверьте номер, размеры, грузоподъёмность и тариф.");
             }
         });
         if (existing && !trailer.optBoolean("active") && text(trailer, "activated_at").isEmpty() &&
@@ -299,7 +353,8 @@ final class FleetScreens {
             return;
         }
         ui.label(settings, "Подстановки: {number} — номер прицепа, {dates} — даты аренды, {total} — стоимость, " +
-            "{address} — адрес, {instructions} — инструкции. Любую подстановку можно удалить или переместить.");
+            "{address} — адрес, {instructions} — инструкции. Если адрес и инструкции отсутствуют в шаблоне, " +
+            "они добавятся в конец сообщения.");
         EditText common = ui.field(settings, "Текст сообщения", template, PARAGRAPH, 5000);
         ui.action(settings, "Сохранить шаблон", true, () -> {
             String message = common.getText().toString();
@@ -310,7 +365,11 @@ final class FleetScreens {
         });
     }
 
-    void clearPrivateData() { template = null; }
+    void clearPrivateData() {
+        template = null;
+        pointFilter = 0;
+        pointFilterLabel = "";
+    }
 
     void resumeUpdate() { updates.resume(); }
 
@@ -326,7 +385,4 @@ final class FleetScreens {
         return value;
     }
 
-    private static String suspensionLabel(String value) {
-        return value.equals("torsion") ? "Подвеска · Торсионная" : "Подвеска · Рессорная";
-    }
 }

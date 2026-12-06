@@ -1,7 +1,5 @@
 package ru.pricepi.staff;
 
-import android.app.AlertDialog;
-import android.content.SharedPreferences;
 import android.graphics.Color;
 import android.text.TextUtils;
 import android.view.Gravity;
@@ -25,9 +23,8 @@ import java.util.Map;
 import static ru.pricepi.staff.StaffApi.text;
 
 final class MonthCalendar {
-    private static final String[] DAYS = {"Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"};
-    private static final String[] COLORS = {"Шалфейный", "Серо-синий", "Песочный", "Лиловый",
-        "Бирюзовый", "Терракотовый", "Оливковый", "Пыльно-розовый"};
+    static final String[] COLOR_NAMES = {"Шалфейный", "Серо-синий", "Песочный", "Лиловый",
+        "Бирюзовый", "Терракотовый", "Оливковый", "Пыльно-розовый", "Цвет по умолчанию"};
     private static final int[] PALETTE = {0xFF748E7B, 0xFF7487A1, 0xFFA18D6E, 0xFF8C7B9C,
         0xFF5B8C8C, 0xFFA67466, 0xFF888A59, 0xFFA47788};
     private static final DateTimeFormatter MONTH = DateTimeFormatter.ofPattern("LLLL yyyy", Ui.RU);
@@ -35,8 +32,7 @@ final class MonthCalendar {
     private final MainActivity app;
     private final OrderScreens bookings;
     private final Ui ui;
-    private final SharedPreferences colors;
-    private final Map<Integer, Integer> defaultColors = new HashMap<>();
+    private final Map<Integer, Integer> colors = new HashMap<>();
     private final Map<LocalDate, List<JSONObject>> entries = new HashMap<>();
     private final Map<LocalDate, LinearLayout> cells = new HashMap<>();
     private YearMonth month = YearMonth.from(BookingRules.today());
@@ -48,18 +44,19 @@ final class MonthCalendar {
         this.app = app;
         this.bookings = bookings;
         ui = app.ui;
-        colors = app.getSharedPreferences("calendar-colors", MainActivity.MODE_PRIVATE);
     }
 
     void open() {
         app.screen("Полный календарь", app::renderTab, null);
-        defaultColors.clear();
+        colors.clear();
         List<JSONObject> trailers = new ArrayList<>(app.fleet);
         trailers.sort(Comparator.comparingInt(t -> t.optInt("id")));
         for (int i = 0; i < trailers.size(); i++) {
-            int color = i < PALETTE.length ? PALETTE[i]
+            JSONObject trailer = trailers.get(i);
+            int preset = trailer.optInt("calendar_color", -1);
+            int color = preset >= 0 && preset < PALETTE.length ? PALETTE[preset] : i < PALETTE.length ? PALETTE[i]
                 : Color.HSVToColor(new float[]{(i * 137.5f) % 360, .31f, .59f});
-            defaultColors.put(trailers.get(i).optInt("id"), color);
+            colors.put(trailer.optInt("id"), color);
         }
         drawMonth();
     }
@@ -77,11 +74,12 @@ final class MonthCalendar {
         header.addView(heading, ui.weight());
         header.addView(ui.iconButton(R.drawable.ic_next, "Следующий месяц", 22, false, () -> move(1)),
             new LinearLayout.LayoutParams(ui.dp(48), ui.dp(48)));
-        ui.action(app.page, "Цвета прицепов", false, this::editColors);
+        LinearLayout table = ui.column();
+        new CalendarGrid(app, app.page, table, this::move);
         LinearLayout days = ui.row();
-        app.page.addView(days);
-        for (String label : DAYS) {
-            TextView day = ui.text(label, 13, ui.muted, true);
+        table.addView(days);
+        for (int i = 0; i < CalendarGrid.DAYS.length; i++) {
+            TextView day = ui.text(CalendarGrid.DAYS[i], 13, i >= 5 ? ui.red : ui.muted, true);
             day.setGravity(Gravity.CENTER);
             days.addView(day, ui.weight());
         }
@@ -93,7 +91,7 @@ final class MonthCalendar {
         LocalDate today = BookingRules.today();
         for (int week = 0; week < weeks; week++) {
             LinearLayout row = ui.row();
-            app.page.addView(row);
+            table.addView(row);
             for (int offset = 0; offset < 7; offset++) {
                 LocalDate date = start.plusDays(week * 7L + offset);
                 LinearLayout cell = ui.column();
@@ -109,14 +107,16 @@ final class MonthCalendar {
                     current ? ui.green : month.equals(YearMonth.from(date)) ? ui.ink : ui.muted, current);
                 number.setGravity(Gravity.CENTER);
                 cell.addView(number, new LinearLayout.LayoutParams(-1, ui.dp(18)));
-                for (int i = 0; i < Math.min(orders.size(), 3); i++) {
-                    if (i == 2 && orders.size() > 3) {
-                        TextView more = ui.text("+" + (orders.size() - 2), 10, ui.muted, true);
-                        more.setGravity(Gravity.CENTER);
-                        cell.addView(more);
-                    } else addMarker(cell, orders.get(i));
+                long occupied = orders.stream().filter(order -> !text(order, "status").equals("pending"))
+                    .map(order -> order.optInt("trailer_id")).distinct().count();
+                if (orders.size() > 3) {
+                    TextView count = ui.text(occupied > 0 ? "Занято\n" + occupied : "Заявок\n" + orders.size(), 10, ui.ink, true);
+                    count.setGravity(Gravity.CENTER);
+                    cell.addView(count);
+                } else {
+                    for (JSONObject order : orders) addMarker(cell, order);
                 }
-                cell.setContentDescription(date.format(DAY) + " · записей: " + orders.size());
+                cell.setContentDescription(date.format(DAY) + " · занято прицепов: " + occupied + " · записей: " + orders.size());
                 cell.setFocusable(true);
                 cell.setOnClickListener(v -> select(date));
             }
@@ -152,7 +152,9 @@ final class MonthCalendar {
         marker.setSingleLine();
         marker.setGravity(Gravity.CENTER);
         marker.setEllipsize(TextUtils.TruncateAt.END);
-        marker.setBackground(ui.shape(pending ? ui.surface : labelColor(color), pending ? color : 0, 3));
+        var background = ui.shape(pending ? ui.surface : labelColor(color), 0, 3);
+        background.setStroke(ui.dp(pending ? 1 : 2), pending ? color : OrderScreens.paid(order) ? ui.green : ui.red);
+        marker.setBackground(background);
         var layout = new LinearLayout.LayoutParams(-1, ui.dp(17));
         layout.topMargin = ui.dp(1);
         cell.addView(marker, layout);
@@ -183,7 +185,7 @@ final class MonthCalendar {
     private void mark(LocalDate day, LinearLayout cell) {
         boolean active = day.equals(selected);
         cell.setSelected(active);
-        cell.setBackground(ui.press(active ? ui.tint : ui.surface, active ? ui.green : ui.line, 7));
+        cell.setBackground(ui.press(active ? ui.tint : CalendarGrid.background(ui, day), active ? ui.green : ui.line, 7));
     }
 
     private void drawPanel() {
@@ -229,25 +231,7 @@ final class MonthCalendar {
     }
 
     private int color(int trailer) {
-        return colors.getInt(Integer.toString(trailer), defaultColors.getOrDefault(trailer, PALETTE[0]));
-    }
-
-    private void editColors() {
-        if (app.fleet.isEmpty()) { app.brief("В парке пока нет прицепов."); return; }
-        String[] labels = app.fleet.stream().map(t -> "Прицеп № " + text(t, "number")).toArray(String[]::new);
-        new AlertDialog.Builder(app).setTitle("Цвета прицепов").setItems(labels, (dialog, position) -> {
-            JSONObject trailer = app.fleet.get(position);
-            String key = Integer.toString(trailer.optInt("id"));
-            String[] choices = java.util.Arrays.copyOf(COLORS, COLORS.length + 1);
-            choices[COLORS.length] = "Цвет по умолчанию";
-            new AlertDialog.Builder(app).setTitle(labels[position]).setItems(choices, (picker, index) -> {
-                SharedPreferences.Editor edit = colors.edit();
-                if (index == COLORS.length) edit.remove(key);
-                else edit.putInt(key, PALETTE[index]);
-                edit.apply();
-                open();
-            }).setNegativeButton("Отменить", null).show();
-        }).setNegativeButton("Закрыть", null).show();
+        return colors.getOrDefault(trailer, PALETTE[0]);
     }
 
     private static int labelColor(int color) {

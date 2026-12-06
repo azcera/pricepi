@@ -4,6 +4,7 @@ import android.app.AlertDialog;
 import android.text.InputType;
 import android.widget.EditText;
 import android.widget.TextView;
+import android.view.View;
 
 import org.json.JSONArray;
 import org.json.JSONException;
@@ -39,9 +40,10 @@ final class UserScreens {
             var card = ui.card(app.page);
             String phone = text(account, "phone");
             String name = text(account, "name");
-            ui.title(card, name.isEmpty() ? (phone.isEmpty() ? "Сотрудник" : phone) : name, 19);
+            ui.title(card, accountTitle(account), 19);
             if (!name.isEmpty() && !phone.isEmpty()) ui.label(card, phone);
             ui.label(card, LABELS[roleIndex(text(account, "role"))] + (account.optBoolean("self") ? " · Вы" : ""));
+            if ("manager".equals(text(account, "role"))) ui.label(card, adminTitle(text(account, "admin_id")));
             ui.action(card, "Редактировать", false, () -> edit(account));
         }
     }
@@ -61,6 +63,12 @@ final class UserScreens {
             "", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD, 256);
         password.setImportantForAutofill(EditText.IMPORTANT_FOR_AUTOFILL_NO);
         int[] role = {roleIndex(oldRole)};
+        String oldAdmin = text(account, "admin_id");
+        String[] admin = {oldAdmin};
+        List<JSONObject> supervisors = accounts.stream()
+            .filter(candidate -> !text(candidate, "id").equals(text(account, "id")) && roleIndex(text(candidate, "role")) > 0)
+            .collect(java.util.stream.Collectors.toList());
+        TextView[] adminButton = new TextView[1];
         if (self) ui.label(card, LABELS[role[0]]);
         else {
             TextView[] roleButton = new TextView[1];
@@ -68,8 +76,17 @@ final class UserScreens {
                 new AlertDialog.Builder(app).setTitle("Роль").setSingleChoiceItems(LABELS, role[0], (dialog, index) -> {
                     role[0] = index;
                     roleButton[0].setText(LABELS[index]);
+                    adminButton[0].setVisibility(index == 0 ? View.VISIBLE : View.GONE);
                     dialog.dismiss();
                 }).setNegativeButton("Отмена", null).show());
+            adminButton[0] = ui.action(card, adminTitle(admin[0]), false, () -> {
+                String[] choices = supervisors.stream().map(UserScreens::accountLabel).toArray(String[]::new);
+                new AlertDialog.Builder(app).setTitle("Администратор менеджера").setItems(choices, (d, index) -> {
+                    admin[0] = text(supervisors.get(index), "id");
+                    adminButton[0].setText(adminTitle(admin[0]));
+                }).setNegativeButton("Отмена", null).show();
+            });
+            adminButton[0].setVisibility(role[0] == 0 ? View.VISIBLE : View.GONE);
         }
         ui.action(card, existing ? "Сохранить" : "Создать пользователя", true, () -> {
             String nextName = name.getText().toString().trim();
@@ -83,6 +100,10 @@ final class UserScreens {
                 app.showError("Пароль должен содержать минимум 8 символов.");
                 return;
             }
+            if (!self && role[0] == 0 && admin[0].isEmpty()) {
+                app.showError("Выберите администратора для менеджера.");
+                return;
+            }
             JSONObject body = json("action", existing ? "edit" : "create");
             try {
                 if (existing) body.put("id", text(account, "id"));
@@ -90,6 +111,7 @@ final class UserScreens {
                 if (!existing || !number.equals(oldPhone)) body.put("phone", number);
                 if (!secret.isEmpty()) body.put("password", secret);
                 if (!self && !ROLES[role[0]].equals(oldRole)) body.put("role", ROLES[role[0]]);
+                if (!self && role[0] == 0 && !admin[0].equals(oldAdmin)) body.put("admin_id", admin[0]);
             } catch (JSONException error) {
                 throw new IllegalStateException(error);
             }
@@ -101,6 +123,24 @@ final class UserScreens {
                 app.confirm("Удалить пользователя и закрыть ему доступ?", "Удалить",
                     () -> save(json("action", "delete", "id", text(account, "id")), "Пользователь удалён")));
         }
+    }
+
+    private String adminTitle(String id) {
+        return accounts.stream().filter(account -> id.equals(text(account, "id")))
+            .map(account -> "Администратор · " + accountLabel(account)).findFirst().orElse("Выбрать администратора");
+    }
+
+    private static String accountTitle(JSONObject account) {
+        String name = text(account, "name");
+        String phone = text(account, "phone");
+        if (!name.isEmpty()) return name;
+        return phone.isEmpty() ? "Сотрудник" : phone;
+    }
+
+    private static String accountLabel(JSONObject account) {
+        String name = text(account, "name");
+        String phone = text(account, "phone");
+        return name.isEmpty() || phone.isEmpty() ? accountTitle(account) : name + " · " + phone;
     }
 
     private void save(JSONObject body, String message) {

@@ -66,7 +66,13 @@ final class Ui {
     }
 
     RippleDrawable press(int fill, int border, int radius) {
-        return new RippleDrawable(ColorStateList.valueOf(0x20778877), shape(fill, border, radius), null);
+        return press(fill, border, radius, 1);
+    }
+
+    RippleDrawable press(int fill, int border, int radius, int stroke) {
+        GradientDrawable background = shape(fill, border, radius);
+        if (border != 0 && stroke != 1) background.setStroke(dp(stroke), border);
+        return new RippleDrawable(ColorStateList.valueOf(0x20778877), background, null);
     }
 
     TextView text(String value, int size, int color, boolean bold) {

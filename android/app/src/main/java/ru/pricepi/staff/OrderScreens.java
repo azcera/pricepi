@@ -4,6 +4,7 @@ import android.app.AlertDialog;
 import android.content.res.ColorStateList;
 import android.text.Editable;
 import android.text.InputType;
+import android.text.TextUtils;
 import android.text.TextWatcher;
 import android.view.Gravity;
 import android.view.View;
@@ -15,26 +16,29 @@ import android.widget.TextView;
 import org.json.JSONObject;
 
 import java.time.LocalDate;
+import java.time.YearMonth;
+import java.time.format.DateTimeFormatter;
+import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.Comparator;
-import java.util.HashMap;
 import java.util.List;
-import java.util.Map;
 import java.util.UUID;
 
 import static ru.pricepi.staff.StaffApi.json;
 import static ru.pricepi.staff.StaffApi.text;
 
 final class OrderScreens {
+    private static final DateTimeFormatter CALENDAR_MONTH = DateTimeFormatter.ofPattern("LLLL yyyy", Ui.RU);
     private final MainActivity app;
     private final Ui ui;
-    private LocalDate week = BookingRules.today();
+    private LocalDate firstVisibleDay = BookingRules.today();
+    private int firstDayOffset;
     private LocalDate calendarStart;
     private int calendarTrailer;
-    private TextView startTile;
+    private CalendarTimeline timeline;
+    private CalendarTimeline.Scroller calendarScroll;
     private TextView selectionHint;
     private TextView cancelSelection;
-    private final Map<TextView, Integer> freeTiles = new HashMap<>();
     private String search = "";
     private int filterTrailer;
     private String filterPayment = "";
@@ -46,127 +50,145 @@ final class OrderScreens {
 
     void calendar() {
         app.homeHeader("Календарь", "Занятость прицепов по дням", null, null);
+        ((View) app.page.getParent()).setNestedScrollingEnabled(true);
         ui.action(app.page, "Полный календарь", false, () -> new MonthCalendar(app, this).open());
+        ui.space(app.page, 10);
         List<JSONObject> visible = app.fleet.stream().filter(t -> t.optBoolean("active")).collect(java.util.stream.Collectors.toList());
         if (calendarStart != null && (visible.stream().noneMatch(t -> t.optInt("id") == calendarTrailer)
                 || bookedOn(calendarTrailer, calendarStart) != null)) clearCalendarSelection();
-        startTile = null;
-        freeTiles.clear();
+        timeline = null;
         LinearLayout controls = ui.card(app.page);
-        LinearLayout top = ui.row();
-        controls.addView(top);
-        top.addView(ui.iconButton(R.drawable.ic_previous, "Предыдущая неделя", 24, false, () -> {
-            week = week.minusWeeks(1);
-            app.renderTab();
-        }), new LinearLayout.LayoutParams(ui.dp(48), ui.dp(48)));
-        TextView period = ui.text(ui.period(week, week.plusDays(6)), 15, ui.ink, true);
-        period.setGravity(Gravity.CENTER);
-        top.addView(period, ui.weight());
-        period.setOnClickListener(v -> RangePicker.jump(app, week, start -> {
-            week = start;
-            app.renderTab();
-        }));
-        top.addView(ui.iconButton(R.drawable.ic_next, "Следующая неделя", 24, false, () -> {
-            week = week.plusWeeks(1);
-            app.renderTab();
-        }), new LinearLayout.LayoutParams(ui.dp(48), ui.dp(48)));
         LinearLayout legend = ui.row();
-        legend.setPadding(0, ui.dp(8), 0, 0);
         controls.addView(legend);
         addLegend(legend, "Оплачено", ui.green);
         addLegend(legend, "Не оплачено", ui.red);
         selectionHint = ui.label(controls, calendarHint());
-        cancelSelection = ui.action(controls, "Отменить выбор", false, () -> {
-            if (startTile != null) markCalendarTile(startTile, calendarStart, false);
-            startTile = null;
+        selectionHint.setLines(2);
+        selectionHint.setEllipsize(TextUtils.TruncateAt.END);
+        selectionHint.setGravity(Gravity.CENTER_VERTICAL);
+        cancelSelection = ui.chip("Отменить выбор", false, () -> {
             calendarStart = null;
             calendarTrailer = 0;
             updateCalendarSelection();
         });
+        cancelSelection.setContentDescription("Отменить выбор дат");
+        app.overlayAboveMenu(cancelSelection);
         if (visible.isEmpty()) {
             ui.label(app.page, app.loaded ? "В обращении пока нет прицепов." : "Загружаем парк…");
         }
-        for (JSONObject trailer : visible) {
-            int id = trailer.optInt("id");
-            LinearLayout card = ui.card(app.page);
-            ui.title(card, "Прицеп № " + text(trailer, "number"), 19);
-            ui.label(card, ui.money(trailer.optLong("rate")) + " / сутки");
-            LinearLayout dates = ui.row();
-            card.addView(dates);
-            for (int i = 0; i < 7; i++) {
-                LocalDate day = week.plusDays(i);
-                TextView value = ui.text(Integer.toString(day.getDayOfMonth()), 12,
-                    day.equals(BookingRules.today()) ? ui.green : ui.muted, true);
-                value.setGravity(Gravity.CENTER);
-                dates.addView(value, ui.weight());
-            }
-            LinearLayout slots = ui.row();
-            card.addView(slots);
-            for (int i = 0; i < 7;) {
-                LocalDate day = week.plusDays(i);
-                JSONObject booked = bookedOn(id, day);
-                int span = 1;
-                if (booked != null) {
-                    while (i + span < 7 && bookedOn(id, day.plusDays(span)) == booked) span++;
-                }
-                boolean selected = id == calendarTrailer && day.equals(calendarStart);
-                TextView tile = booked == null
-                    ? ui.chip("+", selected, null)
-                    : ui.chip(span > 1 ? text(booked, "first_name") : "●", false, () -> open(text(booked, "id")));
-                tile.setSingleLine(true);
-                tile.setEllipsize(android.text.TextUtils.TruncateAt.END);
-                tile.setPadding(ui.dp(2), 0, ui.dp(2), 0);
-                if (booked != null) {
-                    int color = paid(booked) ? ui.green : ui.red;
-                    tile.setTextColor(color);
-                    tile.setBackground(ui.press(ui.surface, color, 8));
-                    tile.setContentDescription(customer(booked) + ", " + ui.date(day) + ", " +
-                        (paid(booked) ? "оплачено" : "не оплачено"));
-                } else {
-                    if (selected) startTile = tile;
-                    markCalendarTile(tile, day, selected);
-                    tile.setOnClickListener(v -> selectCalendarDate(trailer, day, tile));
-                    freeTiles.put(tile, id);
-                }
-                var params = new LinearLayout.LayoutParams(0, ui.dp(44), span);
-                params.setMargins(ui.dp(1), 0, ui.dp(1), 0);
-                slots.addView(tile, params);
-                i += span;
-            }
-        }
+        scrollCalendar(visible);
         updateCalendarSelection();
+    }
+
+    private void scrollCalendar(List<JSONObject> trailers) {
+        TextView monthHeading = ui.title(app.page, calendarMonth(YearMonth.from(firstVisibleDay)), 17);
+        LinearLayout table = ui.row();
+        table.setGravity(Gravity.TOP);
+        var tableSize = new LinearLayout.LayoutParams(-1, -2);
+        tableSize.setMarginEnd(-ui.dp(8));
+        app.page.addView(table, tableSize);
+        LinearLayout names = ui.column();
+        table.addView(names, new LinearLayout.LayoutParams(ui.dp(76), -2));
+        TextView title = ui.text("Прицеп", 12, ui.muted, true);
+        title.setGravity(Gravity.CENTER_VERTICAL);
+        int headerHeight = ui.dp(44);
+        names.addView(title, new LinearLayout.LayoutParams(-1, headerHeight));
+        List<CalendarTimeline.Row> rows = new ArrayList<>();
+        String group = "";
+        int height = headerHeight;
+        for (JSONObject trailer : trailers) {
+            String owner = text(trailer, "owner_id");
+            if (app.api.isSuperAdmin() && !owner.equals(group)) {
+                TextView label = ui.text(text(trailer, "owner_label"), 11, ui.muted, true);
+                label.setMaxLines(2);
+                label.setEllipsize(TextUtils.TruncateAt.END);
+                label.setGravity(Gravity.CENTER_VERTICAL);
+                int groupHeight = ui.dp(40);
+                names.addView(label, new LinearLayout.LayoutParams(-1, groupHeight));
+                rows.add(new CalendarTimeline.Row(null, height, groupHeight));
+                height += groupHeight;
+                group = owner;
+            }
+            String number = text(trailer, "number");
+            TextView name = ui.text(number, 12, ui.ink, true);
+            name.setMaxLines(2);
+            name.setEllipsize(TextUtils.TruncateAt.END);
+            name.setPadding(0, 0, ui.dp(4), 0);
+            name.setGravity(Gravity.CENTER_VERTICAL);
+            name.setContentDescription("Прицеп № " + number);
+            int rowHeight = ui.dp(44);
+            names.addView(name, new LinearLayout.LayoutParams(-1, rowHeight));
+            rows.add(new CalendarTimeline.Row(trailer, height, rowHeight));
+            height += rowHeight;
+        }
+
+        LocalDate today = BookingRules.today();
+        LocalDate earliest = today.minusYears(1);
+        for (JSONObject order : app.orders) {
+            LocalDate start = occupiedStart(order);
+            if (start.isBefore(earliest)) earliest = start;
+        }
+        LocalDate origin = earliest;
+        int dayCount = (int) ChronoUnit.DAYS.between(origin, today.plusDays(730)) + 1;
+        int dayWidth = ui.dp(52);
+        int initialDay = (int) ChronoUnit.DAYS.between(origin, firstVisibleDay);
+
+        CalendarTimeline.Scroller scroll = new CalendarTimeline.Scroller(app);
+        calendarScroll = scroll;
+        table.addView(scroll, new LinearLayout.LayoutParams(0, -2, 1));
+        CalendarTimeline newTimeline = new CalendarTimeline(app, origin, dayCount, dayWidth, headerHeight, height,
+            rows, this::selectCalendarDate, order -> open(text(order, "id")));
+        timeline = newTimeline;
+        scroll.addView(newTimeline);
+
+        Runnable viewportChanged = () -> {
+            int position = Math.max(0, scroll.getScrollX());
+            LocalDate day = origin.plusDays(position / dayWidth);
+            YearMonth month = YearMonth.from(day);
+            if (!month.equals(YearMonth.from(firstVisibleDay))) monthHeading.setText(calendarMonth(month));
+            firstVisibleDay = day;
+            firstDayOffset = position % dayWidth;
+            newTimeline.setViewport(position, scroll.getWidth());
+        };
+        scroll.addOnLayoutChangeListener(new View.OnLayoutChangeListener() {
+            @Override public void onLayoutChange(View view, int left, int top, int right, int bottom,
+                                                 int oldLeft, int oldTop, int oldRight, int oldBottom) {
+                scroll.removeOnLayoutChangeListener(this);
+                scroll.scrollTo(Math.max(0, initialDay) * dayWidth + firstDayOffset, 0);
+                viewportChanged.run();
+                scroll.setOnScrollChangeListener((v, x, y, oldX, oldY) -> {
+                    if (scroll.isAttachedToWindow() && x != oldX) viewportChanged.run();
+                });
+            }
+        });
+    }
+
+    void refreshCalendar() {
+        if (calendarScroll == null || !calendarScroll.deferRefresh(app::renderTab)) app.renderTab();
+    }
+
+    private String calendarMonth(YearMonth month) {
+        String title = month.format(CALENDAR_MONTH);
+        return title.substring(0, 1).toUpperCase(Ui.RU) + title.substring(1);
     }
 
     private void updateCalendarSelection() {
         selectionHint.setText(calendarHint());
         cancelSelection.setVisibility(calendarStart == null ? View.GONE : View.VISIBLE);
-        freeTiles.forEach((tile, id) -> {
-            boolean enabled = calendarStart == null || id == calendarTrailer;
-            tile.setEnabled(enabled);
-            tile.setAlpha(enabled ? 1f : 0.4f);
-        });
+        if (timeline != null) timeline.setSelection(calendarTrailer, calendarStart);
     }
 
     private String calendarHint() {
         return calendarStart == null ? "Выберите первый свободный день"
-            : "Начало: " + ui.date(calendarStart) + ". Выберите последний день для того же прицепа.";
+            : "Начало: " + ui.day(calendarStart) + "\nВыберите последний день";
     }
 
-    private void markCalendarTile(TextView tile, LocalDate day, boolean selected) {
-        tile.setTextColor(selected ? ui.green : ui.ink);
-        tile.setBackground(ui.press(selected ? ui.tint : ui.surface, selected ? ui.green : ui.line, 12));
-        tile.setSelected(selected);
-        tile.setContentDescription((selected ? "Начало брони: " : "Свободный день: ") + ui.date(day));
-    }
-
-    private void selectCalendarDate(JSONObject trailer, LocalDate day, TextView tile) {
+    private void selectCalendarDate(JSONObject trailer, LocalDate day) {
         int id = trailer.optInt("id");
         if (calendarStart != null && calendarTrailer != id) return;
         if (calendarStart == null) {
             calendarStart = day;
             calendarTrailer = id;
-            startTile = tile;
-            markCalendarTile(tile, day, true);
             updateCalendarSelection();
             return;
         }
@@ -185,10 +207,10 @@ final class OrderScreens {
     void clearCalendarSelection() {
         calendarStart = null;
         calendarTrailer = 0;
-        startTile = null;
+        timeline = null;
+        calendarScroll = null;
         selectionHint = null;
         cancelSelection = null;
-        freeTiles.clear();
     }
 
     private void addLegend(LinearLayout legend, String label, int color) {
@@ -210,11 +232,15 @@ final class OrderScreens {
     private JSONObject bookedOn(int trailerId, LocalDate day) {
         for (JSONObject order : app.orders) {
             if (order.optInt("trailer_id") != trailerId) continue;
-            String status = text(order, "status");
-            if (!status.equals("confirmed") && !status.equals("issued") && !status.equals("completed")) continue;
+            if (!occupies(order)) continue;
             if (!day.isBefore(occupiedStart(order)) && !day.isAfter(occupiedEnd(order))) return order;
         }
         return null;
+    }
+
+    static boolean occupies(JSONObject order) {
+        String status = text(order, "status");
+        return status.equals("confirmed") || status.equals("issued") || status.equals("completed");
     }
 
     static LocalDate occupiedStart(JSONObject order) {
@@ -400,13 +426,16 @@ final class OrderScreens {
         app.media.preview(summary, text(trailer, "photo_url"));
 
         LinearLayout contacts = ui.card(app.page);
-        ui.title(contacts, text(order, "phone"), 19);
+        TextView phone = ui.action(contacts, text(order, "phone"), false, () -> app.media.copyPhone(text(order, "phone")));
+        phone.setTextSize(22);
+        phone.setMinHeight(ui.dp(56));
+        phone.setContentDescription("Скопировать номер " + text(order, "phone"));
         ui.action(contacts, "Позвонить", true, () -> app.media.dial(text(order, "phone")));
         LinearLayout messengers = ui.row();
         contacts.addView(messengers);
         for (BookingMedia.Messenger messenger : BookingMedia.Messenger.values()) {
             TextView button = ui.chip(messenger.label, false,
-                () -> app.media.menu(messenger, data, order, () -> details(data, order, back)));
+                () -> app.media.menu(messenger, order, () -> details(data, order, back)));
             var params = ui.weight();
             params.setMargins(0, ui.dp(8), ui.dp(3), 0);
             messengers.addView(button, params);

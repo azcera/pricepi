@@ -52,6 +52,7 @@ final class BookingMedia {
     private Consumer<Upload> uploadCompleted;
     private Consumer<List<Uri>> attachmentsCompleted;
     private boolean uploadPrivate;
+    private String uploadOwner;
 
     record Upload(String key, Uri uri) {}
     record Photo(String key, MainActivity.Job<String> address, Uri uri) {
@@ -80,11 +81,12 @@ final class BookingMedia {
         if (files != null) for (File file : files) file.delete();
     }
 
-    void select(boolean privateImage, Consumer<Upload> selected) {
+    void select(boolean privateImage, String owner, Consumer<Upload> selected) {
         if (app.busy) return;
         Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT).setType("image/*").addCategory(Intent.CATEGORY_OPENABLE);
         uploadCompleted = selected;
         uploadPrivate = privateImage;
+        uploadOwner = owner;
         try { app.startActivityForResult(intent, CHOOSE_IMAGE); }
         catch (ActivityNotFoundException unavailable) { app.brief("Выбор файлов недоступен."); }
     }
@@ -94,11 +96,12 @@ final class BookingMedia {
         uploadCompleted = null;
         if (completed == null || image == null) return;
         boolean privateImage = uploadPrivate;
+        String owner = uploadOwner;
         app.run(() -> {
             byte[] original = StaffApi.read(app.getContentResolver().openInputStream(image), 32_000_000);
             byte[] bytes = jpeg(original);
             JSONObject request = json("format", "jpeg", "data", Base64.encodeToString(bytes, Base64.NO_WRAP),
-                "private", privateImage);
+                "private", privateImage, "owner_id", owner.isEmpty() ? null : owner);
             return new Upload(text((JSONObject) app.api.staff("/staff/photos", request, null), "key"), image);
         }, completed);
     }
@@ -172,13 +175,17 @@ final class BookingMedia {
         if (!launch(new Intent(Intent.ACTION_DIAL, Uri.fromParts("tel", phone, null)))) app.brief("Приложение телефона недоступно.");
     }
 
-    void menu(Messenger messenger, JSONObject data, JSONObject order, Runnable back) {
+    void menu(Messenger messenger, JSONObject order, Runnable back) {
         new AlertDialog.Builder(app).setTitle(messenger.label)
             .setItems(new String[]{"Открыть переписку", "Отправить данные о брони"}, (d, choice) -> {
-                if (choice == 0) openChat(messenger, text(order, "phone"), "");
-                else if (messenger == Messenger.MAX) {
-                    app.run(() -> freshOrder(order), fresh -> composeMax(fresh, back));
-                } else share(messenger, data, order);
+                String phone = text(order, "phone");
+                if (choice == 0) {
+                    openChat(messenger, phone, "");
+                    return;
+                }
+                copyPhone(phone);
+                if (messenger == Messenger.MAX) app.run(() -> freshOrder(order), fresh -> composeMax(fresh, back));
+                else share(messenger, order);
             }).show();
     }
 
@@ -243,7 +250,8 @@ final class BookingMedia {
         String dates = app.ui.period(OrderScreens.date(order, "start_date"), OrderScreens.date(order, "end_date"));
         String total = app.ui.money(order.optLong("total"));
         if (!data.isNull("booking_message_template")) {
-            Matcher fields = TEMPLATE_FIELD.matcher(text(data, "booking_message_template"));
+            String template = text(data, "booking_message_template");
+            Matcher fields = TEMPLATE_FIELD.matcher(template);
             StringBuffer message = new StringBuffer();
             while (fields.find()) {
                 String value = switch (fields.group(1)) {
@@ -253,7 +261,10 @@ final class BookingMedia {
                 };
                 fields.appendReplacement(message, Matcher.quoteReplacement(value));
             }
-            return fields.appendTail(message).toString();
+            StringBuilder result = new StringBuilder(fields.appendTail(message));
+            if (!template.contains("{address}")) addLine(result, text(trailer, "address"));
+            if (!template.contains("{instructions}")) addLine(result, text(trailer, "instructions"));
+            return result.toString();
         }
         StringBuilder message = new StringBuilder();
         addLine(message, text(data, "message"));
@@ -265,20 +276,20 @@ final class BookingMedia {
         return message.toString();
     }
 
-    private void share(Messenger messenger, JSONObject data, JSONObject order) {
-        JSONObject trailer = data.optJSONObject("trailer");
-        if (trailer == null) return;
-        String phone = text(order, "phone");
-        String draft = bookingMessage(data, order, trailer);
-        if (photos(data, trailer, null).isEmpty()) {
-            openChat(messenger, phone, draft);
-            return;
-        }
+    private record PreparedOrder(JSONObject data, ArrayList<Uri> streams) {}
 
+    private void share(Messenger messenger, JSONObject order) {
         app.run(() -> {
             JSONObject fresh = freshOrder(order);
-            return stage(photos(fresh, fresh.getJSONObject("trailer"), null));
-        }, prepared -> shareIntent(messenger, phone, draft, prepared));
+            return new PreparedOrder(fresh, stage(photos(fresh, fresh.getJSONObject("trailer"), null)));
+        }, prepared -> {
+            JSONObject fresh = prepared.data();
+            JSONObject customer = fresh.optJSONObject("order");
+            if (customer == null) return;
+            String phone = text(customer, "phone");
+            if (!phone.equals(text(order, "phone"))) copyPhone(phone);
+            shareIntent(messenger, phone, bookingMessage(fresh, customer, fresh.optJSONObject("trailer")), prepared.streams());
+        });
     }
 
     private void composeMax(JSONObject data, Runnable back) {
@@ -375,10 +386,9 @@ final class BookingMedia {
     private void shareIntent(Messenger messenger, String phone, String text, ArrayList<Uri> streams) {
         if (streams.isEmpty()) { openChat(messenger, phone, text); return; }
         Intent share = imageShare(text, streams);
-        copy("Данные брони", text);
         for (String packageName : messenger.packages) {
             if (launch(new Intent(share).setPackage(packageName))) {
-                app.brief("Выберите получателя в " + messenger.label + ". Текст также скопирован.");
+                app.brief("Выберите получателя в " + messenger.label + ".");
                 return;
             }
         }
@@ -406,6 +416,11 @@ final class BookingMedia {
         for (int i = 1; i < streams.size(); i++) clip.addItem(new ClipData.Item(streams.get(i)));
         share.setClipData(clip);
         return share;
+    }
+
+    void copyPhone(String phone) {
+        copy("Телефон клиента", phone);
+        app.brief("Номер скопирован");
     }
 
     private void copy(String label, String value) {

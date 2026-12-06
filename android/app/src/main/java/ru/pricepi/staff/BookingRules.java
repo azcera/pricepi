@@ -35,6 +35,12 @@ final class BookingRules {
         return issued.isBefore(planned) ? issued : planned;
     }
 
+    static int calendarRunEnd(int[] bookings, int first) {
+        int end = first + 1;
+        while (end < bookings.length && bookings[end] == bookings[first]) end++;
+        return end;
+    }
+
     static String group(String status, LocalDate end, LocalDate today) {
         return switch (status) {
             case "pending" -> "pending";
